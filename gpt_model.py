@@ -20,6 +20,10 @@ class GPTConfig:
     ffn_type: str = "relu"  # relu, swiglu 테스트 옵션
     norm_type: str = "layernorm"  # layernorm, rmsnorm
     qk_norm: bool = False  # attention q, k 정규화
+    fused_qkv: bool = False
+    tie_word_embeddings: bool = False
+    scale_residual_init: bool = False
+    rope_fp32: bool = False
 
 
 class RMSNorm(nn.Module):
@@ -36,6 +40,8 @@ class RMSNorm(nn.Module):
 
 
 def make_norm(norm_type: str, dim: int) -> nn.Module:
+    if norm_type == "torch_rmsnorm":
+        return nn.RMSNorm(dim)
     return RMSNorm(dim) if norm_type == "rmsnorm" else nn.LayerNorm(dim)
 
 class FeedFowordBlock(nn.Module):
@@ -69,53 +75,68 @@ class ResConnection(nn.Module):
 
 
 class MultiHeadAttention(nn.Module):
-    def __init__(self, d_model: int, h: int, dropout: float, qk_norm: bool = False):
+    def __init__(
+        self, d_model, h, dropout, qk_norm=False, *,
+        fused_qkv=False, qk_norm_type="rmsnorm", rope_fp32=False,
+    ):
         super().__init__()
         if d_model % h:
             raise ValueError("d_model must be divisible by h")
+
         self.d_model = d_model
         self.h = h
         self.d_k = d_model // h
         if self.d_k % 2:
             raise ValueError("RoPE requires even-sized attention heads")
-        # Keep the original separate, bias-free Q/K/V/output projections.
-        self.w_q = nn.Linear(d_model, d_model, bias=False)
-        self.w_k = nn.Linear(d_model, d_model, bias=False)
-        self.w_v = nn.Linear(d_model, d_model, bias=False)
+
+        self.fused_qkv = fused_qkv
+        self.rope_fp32 = rope_fp32
+
+        if fused_qkv:
+            self.w_qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        else:
+            self.w_q = nn.Linear(d_model, d_model, bias=False)
+            self.w_k = nn.Linear(d_model, d_model, bias=False)
+            self.w_v = nn.Linear(d_model, d_model, bias=False)
+
         self.w_o = nn.Linear(d_model, d_model, bias=False)
         self.dropout = nn.Dropout(dropout)
         self.qk_norm = qk_norm
         if qk_norm:
-            self.q_norm = RMSNorm(self.d_k)
-            self.k_norm = RMSNorm(self.d_k)
+            self.q_norm = make_norm(qk_norm_type, self.d_k)
+            self.k_norm = make_norm(qk_norm_type, self.d_k)
 
-    def forward(self, x: torch.Tensor, cos: torch.Tensor,
-                sin: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    def forward(self, x, cos, sin, mask):
         B, T, C = x.shape
         if C != self.d_model:
             raise ValueError(f"Expected d_model={self.d_model}; received {C}")
         if cos.shape != (T, self.d_k) or sin.shape != (T, self.d_k):
-            raise ValueError("Invalid RoPE tables: expected (seq_len, head_dim)")
-        q = self.w_q(x).reshape(B, T, self.h, self.d_k).transpose(1, 2)
-        k = self.w_k(x).reshape(B, T, self.h, self.d_k).transpose(1, 2)
-        v = self.w_v(x).reshape(B, T, self.h, self.d_k).transpose(1, 2)
+            raise ValueError("Invalid RoPE tables")
+
+        if self.fused_qkv:
+            q, k, v = self.w_qkv(x).reshape(
+                B, T, 3, self.h, self.d_k
+            ).permute(2, 0, 3, 1, 4)
+        else:
+            q = self.w_q(x).reshape(B, T, self.h, self.d_k).transpose(1, 2)
+            k = self.w_k(x).reshape(B, T, self.h, self.d_k).transpose(1, 2)
+            v = self.w_v(x).reshape(B, T, self.h, self.d_k).transpose(1, 2)
 
         if self.qk_norm:
-            q = self.q_norm(q)  # head 차원(d_k) 기준 정규화, rope 전에
-            k = self.k_norm(k)
+            q, k = self.q_norm(q), self.k_norm(k)
 
-        # embedding.py supplies real RoPE functions. Q/K must be rotated
-        # AFTER reshaping into heads but BEFORE the scaled-dot-product.
-        cos = cos[None, None, :, :].to(dtype=q.dtype)
-        sin = sin[None, None, :, :].to(dtype=q.dtype)
+        cos, sin = cos[None, None], sin[None, None]
+        if not self.rope_fp32:
+            cos, sin = cos.to(q.dtype), sin.to(q.dtype)
         q = apply_rope(q, cos, sin)
         k = apply_rope(k, cos, sin)
 
         out = F.scaled_dot_product_attention(
-            q, k, v, dropout_p=self.dropout.p if self.training else 0.0,
-            is_causal=True)
-        out = out.transpose(1, 2).contiguous().reshape(B, T, C)
-        return self.w_o(out)
+            q, k, v,
+            dropout_p=self.dropout.p if self.training else 0.0,
+            is_causal=True,
+        )
+        return self.w_o(out.transpose(1, 2).reshape(B, T, C))
 
 
 class DecoderBlock(nn.Module):
@@ -162,10 +183,21 @@ class GPTModel(nn.Module):
             max_len=config.seq_len,
             pad_id=config.pad_id,
         )
+        qk_norm_type = (
+            "torch_rmsnorm" if config.norm_type == "torch_rmsnorm" else "rmsnorm"
+        )
         blocks = nn.ModuleList([
             DecoderBlock(
                 config.d_model,
-                MultiHeadAttention(config.d_model, config.n_heads, config.dropout, config.qk_norm),
+                MultiHeadAttention(
+                    config.d_model,
+                    config.n_heads,
+                    config.dropout,
+                    qk_norm=config.qk_norm,
+                    fused_qkv=config.fused_qkv,
+                    qk_norm_type=qk_norm_type,
+                    rope_fp32=config.rope_fp32,
+                ),
                 (SwiGLUBlock if config.ffn_type == "swiglu" else FeedFowordBlock)
                 (config.d_model, config.d_ff, config.dropout),
                 config.dropout,
@@ -175,6 +207,8 @@ class GPTModel(nn.Module):
         ])
         self.decoder = Decoder(config.d_model, blocks, config.norm_type)
         self.lm_head = nn.Linear(config.d_model, config.vocab_size, bias=False)
+        if config.tie_word_embeddings:
+            self.lm_head.weight = self.embed.tok.weight
         # Scratch-only initialization for this model's new Linear weights;
         # existing EmbeddingLayer initializes its own token weights with std=.02.
         for module in self.modules():
@@ -182,6 +216,11 @@ class GPTModel(nn.Module):
                 nn.init.normal_(module.weight, mean=0.0, std=0.02)
                 if module.bias is not None:
                     nn.init.zeros_(module.bias)
+        if config.scale_residual_init:
+            std = 0.02 / math.sqrt(2 * config.n_layers)
+            for name, param in self.named_parameters():
+                if name.endswith(("w_o.weight", "w_down.weight", "linear_2.weight")):
+                    nn.init.normal_(param, mean=0.0, std=std)
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         if input_ids.ndim != 2:

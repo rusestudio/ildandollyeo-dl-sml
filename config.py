@@ -44,6 +44,10 @@ class ModelConfig:
     ffn_type: str = "swiglu"  # relu, swiglu
     norm_type: str = "rmsnorm"  # layernorm ,rmsnorm
     qk_norm: bool = True
+    fused_qkv: bool = False
+    tie_word_embeddings: bool = False
+    scale_residual_init: bool = False
+    rope_fp32: bool = False
 
 
 @dataclass
@@ -63,6 +67,10 @@ class PretrainConfig:
     max_grad_norm: float = 1.0  # gradient clipping
     optimizer: str = "muon"
     compile: bool = True
+    lr_schedule: str = "cosine"
+    decay_ratio: float = 0.2
+    z_loss: float = 0.0
+    adamw_decay_embeddings: bool = True
 
     eval_steps: int = 2000  # 10000
     eval_iters: int = 50

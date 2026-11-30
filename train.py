@@ -3,7 +3,7 @@ import sys
 import math
 import time
 from ast import literal_eval
-from dataclasses import asdict
+from dataclasses import asdict, replace
 
 import torch
 import torch.nn.functional as F
@@ -23,22 +23,72 @@ tokenizer_config = TokenizerConfig()
 model_config = ModelConfig()
 train_config = PretrainConfig()
 
+# 사전학습
+pretrain_8000 = "--pretrain-8000" in sys.argv[1:]
+if pretrain_8000:
+    data_config = replace(data_config, seq_len=1024)
+    model_config = replace(
+        model_config,
+        hidden_size=1024,
+        num_layers=24,
+        num_heads=16,
+        ffn_hidden_size=2816,
+        ffn_type="swiglu",
+        dropout=0.0,
+        norm_type="torch_rmsnorm",
+        qk_norm=True,
+        fused_qkv=True,
+        tie_word_embeddings=True,
+        scale_residual_init=True,
+        rope_fp32=True,
+    )
+    train_config = replace(
+        train_config,
+        optimizer="adamw",
+        batch_size=16,
+        gradient_accumulation_steps=32,
+        max_steps=8000,
+        learning_rate=3e-4,
+        min_lr=3e-5,
+        warmup_steps=400,
+        lr_schedule="wsd",
+        decay_ratio=0.2,
+        z_loss=1e-4,
+        adamw_decay_embeddings=False,
+        eval_steps=500,
+        eval_iters=50,
+        wandb_log=False,
+        wandb_run_name="pretrain_8000",
+    )
+
 # 터미널 명령줄에서 설정 덮어쓰기 위함
 for arg in sys.argv[1:]:
-    key, val = arg.split("=")
+    if arg == "--pretrain-8000":
+        continue
+    key, val = arg.split("=", 1)
     try:
         val = literal_eval(val)
     except (ValueError, SyntaxError):
         pass
-    for cfg in (data_config, model_config, train_config):
+    for cfg in (data_config, tokenizer_config, model_config, train_config):
         if hasattr(cfg, key):
             setattr(cfg, key, val)
 
 
-# warmup -> cosine decay
+# 스케줄
 def get_lr(it):
     if it < train_config.warmup_steps:
         return train_config.learning_rate * (it + 1) / train_config.warmup_steps
+    if train_config.lr_schedule == "wsd":
+        total = train_config.max_steps
+        decay_start = max(
+            train_config.warmup_steps,
+            int(total * (1 - train_config.decay_ratio)),
+        )
+        progress = max(0, it - decay_start) / max(1, total - decay_start)
+        return train_config.learning_rate + progress * (
+            train_config.min_lr - train_config.learning_rate
+        )
     decay_ratio = (it - train_config.warmup_steps) / (
         train_config.max_steps - train_config.warmup_steps
     )
@@ -58,6 +108,8 @@ def estimate_loss():
         x, y = x.to(device), y.to(device)
         with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
             logits = model(x)
+            if pretrain_8000:
+                logits = logits.float()
             loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), y.reshape(-1))
         losses.append(loss.item())
     model.train()
@@ -77,7 +129,9 @@ def generate(
     )
     for _ in range(max_new_tokens):
         idx_cond = idx[:, -gpt_config.seq_len :]
-        with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+        with torch.autocast(
+            device_type="cuda", dtype=torch.bfloat16, enabled=not pretrain_8000
+        ):
             logits = raw_model(idx_cond)[:, -1, :]
         logits = logits.float() / temperature
         # logits = model(idx_cond)[:, -1, :] / temperature
@@ -125,7 +179,7 @@ if __name__ == "__main__":
         * data_config.seq_len
         * train_config.gradient_accumulation_steps
     )
-    print(f"run {run_name}, tokens per step {tokens_per_step:,}")
+    print(f"실험 {run_name}, step당 토큰 {tokens_per_step:,}")
 
     if train_config.wandb_log:
         wandb.init(
@@ -151,7 +205,8 @@ if __name__ == "__main__":
         shuffle=True,
         num_workers=train_config.num_workers,
         pin_memory=True,
-        drop_last=True,
+        drop_last=not pretrain_8000,
+        persistent_workers=pretrain_8000 and train_config.num_workers > 0,
     )
     val_loader = DataLoader(
         val_ds,
@@ -159,6 +214,7 @@ if __name__ == "__main__":
         shuffle=False,
         num_workers=train_config.num_workers,
         pin_memory=True,
+        persistent_workers=pretrain_8000 and train_config.num_workers > 0,
     )
     tokenizer = Tokenizer.from_file(tokenizer_config.tokenizer_path)
     eos_id = meta["eos_id"]
@@ -172,15 +228,17 @@ if __name__ == "__main__":
         n_heads=model_config.num_heads,
         d_ff=model_config.ffn_hidden_size,
         dropout=model_config.dropout,
-        pad_id=meta["pad_id"],
+        pad_id=None if pretrain_8000 else meta["pad_id"],
         ffn_type=model_config.ffn_type,
         norm_type=model_config.norm_type,
         qk_norm=model_config.qk_norm,
+        fused_qkv=model_config.fused_qkv,
+        tie_word_embeddings=model_config.tie_word_embeddings,
+        scale_residual_init=model_config.scale_residual_init,
+        rope_fp32=model_config.rope_fp32,
     )
     raw_model = GPTModel(gpt_config).to(device)
-    print(
-        f"number of parameters: {sum(p.numel() for p in raw_model.parameters()) / 1e6:.2f}M"
-    )
+    print(f"파라미터 수: {sum(p.numel() for p in raw_model.parameters()) / 1e6:.2f}M")
 
     # optimizer
     # Muon : attention /FFN의 2D 행렬만, embedding, lm_head, norm 은 AdamW
@@ -211,6 +269,13 @@ if __name__ == "__main__":
         ]
     else:
         decay = [p for n, p in named if p.dim() >= 2]
+        if not train_config.adamw_decay_embeddings:
+            nodecay.extend(
+                p for n, p in named if p.dim() >= 2 and n.startswith("embed.")
+            )
+            decay = [
+                p for n, p in named if p.dim() >= 2 and not n.startswith("embed.")
+            ]
         optimizers = [
             torch.optim.AdamW(
                 [
@@ -249,7 +314,7 @@ if __name__ == "__main__":
         if step % train_config.eval_steps == 0 or last_step:
             val_loss = estimate_loss()
             print(
-                f"step {step}: val loss {val_loss:.4f}, val ppl {math.exp(val_loss):.2f}"
+                f"step {step}: 검증 loss {val_loss:.4f}, PPL {math.exp(val_loss):.2f}"
             )
             if train_config.wandb_log:
                 wandb.log(
@@ -275,9 +340,14 @@ if __name__ == "__main__":
             x, y = next(batches)
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
                 logits = model(x)
-                loss = F.cross_entropy(logits.view(-1, logits.size(-1)), y.view(-1))
+                if train_config.z_loss > 0:
+                    logits = logits.float()
+                loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), y.reshape(-1))
             loss = loss / accum
             loss_accum += loss.item()
+            if train_config.z_loss > 0:
+                z = logits.logsumexp(dim=-1).square().mean()
+                loss = loss + train_config.z_loss * z / accum
             loss.backward()
 
         norm = torch.nn.utils.clip_grad_norm_(
@@ -293,7 +363,7 @@ if __name__ == "__main__":
             tok_per_sec = tokens_per_step * train_config.log_steps / dt
             print(
                 f"step {step}: loss {loss_accum:.4f}, lr {lr:.2e}, norm {norm:.2f}, "
-                f"time {dt * 1000:.0f}ms, {tok_per_sec:,.0f} tok/s"
+                f"소요 {dt * 1000:.0f}ms, {tok_per_sec:,.0f} tok/s"
             )
             if train_config.wandb_log:
                 wandb.log(
