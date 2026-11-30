@@ -81,3 +81,35 @@ class PretrainConfig:
     wandb_log: bool = True
     wandb_project: str = "ildandollyeo-dl-sml"
     wandb_run_name: str = ""
+
+@dataclass
+class FinetuneConfig:
+    data_path: str = "/data/finetuning-dataset/train.parquet"
+    out_dir: str = "checkpoints/finetune"
+    pretrained_path: str = "checkpoints/best.pt"  # 실행 시 checkpoints/<run_name>/best.pt
+
+    # 입출력 형식 확인 후 컬럼명, 템플릿 수정
+    prompt_template: str = "{question}\n(A) {choices[0]}\n(B) {choices[1]}\n(C) {choices[2]}\n(D) {choices[3]}\nAnswer: ("
+    answer_options: tuple[str, ...] = ("A", "B", "C", "D")
+    val_size: float = 0.05
+    split_seed: int = 42
+
+    batch_size: int = 16
+    gradient_accumulation_steps: int = 4
+    num_epochs: int = 1
+    learning_rate: float = 1e-4  # 사전학습 지식을 덜 망가뜨리기 위해 pretrain보다 작게 둠
+    min_lr: float = 1e-5
+    warmup_ratio: float = 0.03
+    adam_betas: tuple[float, float] = (0.9, 0.95)
+    weight_decay: float = 0.1
+    max_grad_norm: float = 1.0
+    dropout: float = 0.1  # 데이터가 작아 과적합 방지
+
+    eval_steps: int = 100
+    log_steps: int = 10
+    random_seed: int = 42
+
+    # 학습 중 샘플 생성
+    max_new_tokens: int = 100
+    temperature: float = 0.8
+    top_k: int = 50
